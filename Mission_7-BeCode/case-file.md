@@ -41,13 +41,23 @@ Status key: ✅ done · 🔄 in progress · ⏳ blocked / waiting · ⬜ not sta
 4. **Persistence** — a new local admin account `support-adm` is created and added to Administrators, giving the intruder a way back in independent of `helpdesk`.
 5. **Anti-forensics** — the Security event log service is stopped once (`1100`) near the start of the window, and recon files are deleted near the end.
 
-**Still to do:** confirm flag A's exact value against the briefing's expected format; check the shared Mission 5 workspace / domain controller side for what `training01` and `svc-app58` did beyond this seat (the Kerberoasting self-check lives there); pin down the MITRE techniques precisely; work out containment (what's within seat-58 rights vs. the `training01` domain account, which isn't); and write the detection recommendation once the slowest-found move is settled.
+**Shared workspace (`log-hamilton`, the domain controller's central log) cross-check.** Opened the `log-hamilton` Sentinel workspace (DC01) and ran the equivalent query against `SecurityEvent` for EventID 4769 (Kerberos service ticket requests), filtered to `svc-app58`. This surfaces something that never appears in `WKS-L58`'s own log, because Kerberos ticket issuance is logged at the KDC (the DC), not on the requesting workstation:
+
+- A long baseline of **`TicketEncryptionType = 0x12`** (AES256-CTS-HMAC-SHA1-96) from `10.50.0.58` (WKS-L58 itself) going back to 04/11/2026 — this is the normal, legitimate ticket traffic for the scheduled task/service running as `svc-app58`.
+- 4 occurrences of **`TicketEncryptionType = 0x17`** (RC4-HMAC) from `10.50.0.1` between 05/11 and 16/11/2026 — this lines up with my own earlier Mission 6 Kerberoasting test/crack from the lab's attacker-facing host, not this incident.
+- **2 occurrences of `TicketEncryptionType = 0x17` (RC4-HMAC) from `10.50.0.58` (WKS-L58 itself) at `2026-11-30T14:07:45`–`14:07:49` UTC** — i.e. *during* the `training01` batch-logon pivot window (`14:07:44`–`14:08:45`). This is the actual find: once the intruder had pivoted to the domain account `training01`, they (or the scheduled task running as it) requested an **RC4-encrypted** service ticket for `svc-app58`'s SPN — the classic Kerberoasting downgrade request, requesting the weaker encryption type specifically so the ticket is crackable offline — rather than the AES ticket the account would otherwise get.
+
+**This answers two things at once.** The move itself (requesting an RC4 ticket for `svc-app58`'s SPN) only shows up in `log-hamilton` — `WKS-L58`'s own Security log has no record of Kerberos ticket issuance, since that happens at the DC. And it is the Mission 6 self-check verdict: the Mission 6 password-policy hardening changed *how hard* the ticket is to crack, but it did not stop the KDC from handing out an RC4 ticket when one is requested — the service account's `msDS-SupportedEncryptionTypes` still permits RC4, so the account remains Kerberoastable in principle even after the fix. That's a gap the password-length change alone doesn't close.
+
+**Confirmed on CTFd:** flag C is the MITRE technique for this move — Kerberoasting, **T1558.003**. Flag D is the encryption type itself — **`0x17`** (RC4-HMAC). All four Mission 7 flags (A, B, C, D) are now solved.
+
+**Still to do:** pin down the full MITRE mapping for the remaining moves in the chain (the three above are confirmed, the rest in the Section 3 table below are still a draft); work out containment (what's within seat-58 rights vs. the `training01` domain account, which isn't); and write the detection recommendation, now a strong candidate given the self-check finding: the M6 rule pack doesn't currently alert on RC4-ticket requests for hardened service accounts at all, even though the password-policy fix left that gap open.
 
 ---
 
 ## 1. Executive summary — 🔄 in progress
 
-**Working draft:** On 30/11/2026, between roughly 13:53 and 14:09 UTC, an intruder reused a known weak local account (`helpdesk`) from external address `10.50.0.100` to RDP into `WKS-L58`, then used a scheduled task to pivot into the domain account `training01`, created a new local administrator account (`support-adm`) for persistence, and briefly disabled Windows event logging and deleted recon notes to cover their tracks. The local `support-adm` backdoor has since been removed (see Containment); the domain account `training01` is outside seat-58's rights to touch and is the subject of a change request. Full severity assessment pending the shared-workspace cross-check.
+**Working draft:** On 30/11/2026, between roughly 13:53 and 14:09 UTC, an intruder reused a known weak local account (`helpdesk`) from external address `10.50.0.100` to RDP into `WKS-L58`, then used a scheduled task to pivot into the domain account `training01`, used that foothold to attempt Kerberoasting against the already-hardened `svc-app58` service account (confirmed via the domain controller's own logs), created a new local administrator account (`support-adm`) for persistence, and briefly disabled Windows event logging and deleted recon notes to cover their tracks. The local `support-adm` backdoor has since been removed (see Containment); the domain account `training01` is outside seat-58's rights to touch and is the subject of a change request. The Mission 6 hardening held against offline password cracking but not against a renewed Kerberoasting attempt, since the account still issues RC4 tickets (see Section 4).
 
 ## 2. Timeline of the full chain — 🔄 in progress
 
@@ -62,24 +72,30 @@ Status key: ✅ done · 🔄 in progress · ⏳ blocked / waiting · ⬜ not sta
 | 14:06:00 | `helpdesk` RDP (RemoteInteractive) logon from 10.50.0.100 | `SecurityEvent`, EventID 4624, LogonType 10 | own |
 | 14:07:44–14:08:45 | `training01` (domain account) batch logons ×4 | `SecurityEvent`, EventID 4624, LogonType 4 | own |
 | 14:08:13 | Local account `support-adm` created, enabled, added to Administrators | `SecurityEvent`, EventID 4720/4722/4738/4724/4732 | own |
+| 14:07:45–14:07:49 | RC4 (`0x17`) Kerberos service ticket requested for `svc-app58`'s SPN from WKS-L58 — Kerberoasting attempt against the already-hardened account | `SecurityEvent`, EventID 4769, TicketEncryptionType 0x17 | shared (`log-hamilton`) |
 
-*(Rows above are provisional — pending the shared Mission 5 workspace / DC-side evidence for the pivot and self-check, which will add rows and may re-order/merge some of these.)*
+*(Flag-confirmed rows above are now final; the detailed MITRE mapping in Section 3 below is still being finished.)*
 
-## 3. MITRE ATT&CK mapping — ⬜ not started
+## 3. MITRE ATT&CK mapping — 🔄 in progress
 
-Draft mapping to confirm once the full chain is settled: Valid Accounts (T1078) for the `helpdesk` reuse, Remote Services: RDP (T1021.001) for the interactive logon, Scheduled Task (T1053.005) for the persistence/pivot mechanism, Create Account: Local Account (T1136.001) for `support-adm`, Indicator Removal: Clear Windows Event Logs (T1070.001) for the `1100` event, and Indicator Removal: File Deletion (T1070.004) for the recon-file cleanup.
+Confirmed via CTFd flags: **T1558.003** (Steal or Forge Kerberos Tickets: Kerberoasting) for the RC4 ticket request against `svc-app58` from `log-hamilton` — the move visible only on the domain-controller side, not on the workstation.
 
-## 4. Mission 6 hardening self-check — ⬜ not started
+Draft mapping for the rest of the chain, to finalize: Valid Accounts (T1078) for the `helpdesk` reuse, Remote Services: RDP (T1021.001) for the interactive logon, Scheduled Task (T1053.005) for the persistence/pivot mechanism, Create Account: Local Account (T1136.001) for `support-adm`, Indicator Removal: Clear Windows Event Logs (T1070.001) for the `1100` event, and Indicator Removal: File Deletion (T1070.004) for the recon-file cleanup.
 
-Verdict on whether the Mission 6 fix(es) held against this intruder, with the evidence (expected: the Kerberoasting fix from Mission 6 Step 2, checked against the encryption type seen on the replay in the shared workspace). **Blocked on access to the shared Mission 5 workspace.**
+## 4. Mission 6 hardening self-check — ✅ done
+
+**Verdict: partial hold.** The Mission 6 fix (raising the password length/complexity on `svc-app58` and the domain's Fine-Grained Password Policy for service accounts) did its job for what it targeted — the account's password itself is no longer in `rockyou.txt` and a cracking attempt against it would now be far slower. But the self-check against `log-hamilton` shows the fix did not close the whole hole: the account still responded to a Kerberoasting-style request with an **RC4-HMAC (`0x17`)** ticket at `2026-11-30T14:07:45` UTC, during the `training01` pivot — RC4 is still an *allowed* encryption type for this SPN (`msDS-SupportedEncryptionTypes` wasn't restricted to AES-only), so the account remains theoretically Kerberoastable even with a strong password; it would just take meaningfully longer to crack than before Mission 6. This is a gap the password-length change alone doesn't cover, and it is the detection-recommendation candidate in Section 6.
 
 ## 5. Containment — ⬜ not started
 
 What was removed/changed on `WKS-L58`, proof it's gone, and the change request for the one thing not within seat-58 rights (the domain account `training01` in the chain — provisional, to be confirmed as Flag B).
 
-## 6. Detection recommendation — ⬜ not started
+## 6. Detection recommendation — 🔄 in progress
 
-One rule/setting proposal for the move that was slowest to find, and why the Mission 6 rule pack missed it. Candidate: the scheduled-task edit storm (dozens of `4702` events in the same second) went undetected because the M6 rule pack doesn't currently alert on `4702` volume/burst at all — worth proposing as the new rule once the full chain is confirmed.
+Two candidates, both real gaps the M6 rule pack doesn't cover:
+
+1. **RC4 Kerberos ticket requests for hardened service accounts** (the slowest move to find — it only surfaced once the shared `log-hamilton` workspace was queried, since the local workstation log has no record of ticket issuance at all). The M6 rule pack currently alerts on the password being weak enough to crack, but has no rule watching `SecurityEvent` EventID 4769 for `TicketEncryptionType == "0x17"` against accounts the pack is supposed to be protecting — so even after Step 2's password fix, a renewed Kerberoasting attempt against the same account would go completely unseen. Proposed rule: alert on any 4769 for `svc-app58` (or any `svc-*` SPN) where `TicketEncryptionType != "0x12"`, since AES should be the only type those accounts ever present.
+2. The scheduled-task edit storm (dozens of `4702` events in the same second) also went undetected locally, since the M6 rule pack doesn't alert on `4702` volume/burst at all.
 
 ---
 
@@ -89,8 +105,8 @@ One rule/setting proposal for the move that was slowest to find, and why the Mis
 |---|---|---|
 | A | Source address of the intrusion onto the seat | ✅ confirmed on CTFd: `10.50.0.100` (source of the `helpdesk` brute-force + RDP logon) |
 | B | The account in the chain not seat-58's to contain | ✅ confirmed on CTFd: `training01` (domain account, not local to this seat) |
-| C | MITRE technique of the move visible only in the shared workspace | ⏳ CTFd confirms this move "shows up only in the central logs (`log-hamilton`), not on your workstation" — not yet queried there |
-| D | Encryption type from the Mission 6 self-check | ⏳ CTFd wants the domain-side Kerberos ticket-encryption-type for `svc-app58` — **this challenge allows only 1 submission attempt**, so it must be confirmed against a real 4769 event in `log-hamilton` before submitting, not guessed |
+| C | MITRE technique of the move visible only in the shared workspace | ✅ confirmed on CTFd: `T1558.003` (Kerberoasting — RC4 ticket request for `svc-app58`, visible only in `log-hamilton`'s 4769 events) |
+| D | Encryption type from the Mission 6 self-check | ✅ confirmed on CTFd: `0x17` (RC4-HMAC), from a real 4769 event in `log-hamilton` at 2026-11-30T14:07:45 UTC — submitted on the first and only allowed attempt |
 
 ## No-secrets note
 
